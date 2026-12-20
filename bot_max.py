@@ -1,7 +1,10 @@
 import asyncio
 import json
 import os
+import tempfile
+import threading
 from datetime import datetime
+from http.server import HTTPServer, BaseHTTPRequestHandler
 from dotenv import load_dotenv
 from maxapi import Bot, Dispatcher
 from maxapi.types import MessageCreated, BotStarted, Command, BotCommand
@@ -14,7 +17,6 @@ MAX_BOT_TOKEN = os.getenv("MAX_BOT_TOKEN")
 if not MAX_BOT_TOKEN:
     raise ValueError("Ошибка: не найден MAX_BOT_TOKEN в файле .env!")
 
-import tempfile
 JOURNAL_FILE = os.path.join(tempfile.gettempdir(), "journal_max.json") if os.name != "nt" else "journal_max.json"
 
 bot = Bot(token=MAX_BOT_TOKEN)
@@ -22,6 +24,9 @@ dp = Dispatcher()
 
 # Храним текущий режим диалога для каждого пользователя (сон или знак)
 user_state = {}
+
+# Храним ID уже обработанных сообщений, чтобы исключить двойные ответы
+processed_mids = set()
 
 WELCOME_TEXT = """Добро пожаловать в дневник осознанности и знаков.
 
@@ -125,6 +130,14 @@ async def cmd_itog(event: MessageCreated):
 
 @dp.message_created()
 async def handle_text(event: MessageCreated):
+    mid = getattr(event.message.body, "mid", None)
+    if mid:
+        if mid in processed_mids:
+            return
+        processed_mids.add(mid)
+        if len(processed_mids) > 1000:
+            processed_mids.clear()
+
     text = (event.message.body.text or "").strip()
     if not text or text.startswith("/"):
         return
@@ -171,10 +184,6 @@ async def main():
 
 
 if __name__ == "__main__":
-    import threading
-    from http.server import HTTPServer, BaseHTTPRequestHandler
-
-
     class HealthHandler(BaseHTTPRequestHandler):
         def do_GET(self):
             self.send_response(200)
