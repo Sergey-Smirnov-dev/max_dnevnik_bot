@@ -1,0 +1,26 @@
+name: Build and Push to Cloud.ru
+
+on:
+  push:
+    branches: [ main, master ]
+
+jobs:
+  build-and-push:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Log in to Cloud.ru Artifact Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ secrets.CLOUD_REGISTRY_URL }}
+          username: ${{ secrets.CLOUD_KEY_ID }}
+          password: ${{ secrets.CLOUD_KEY_SECRET }}
+
+      - name: Build and push Docker image
+        uses: docker/build-push-action@v5
+        with:
+          context: .
+          push: true
+          tags: ${{ secrets.CLOUD_REGISTRY_URL }}/max-bot:latest
