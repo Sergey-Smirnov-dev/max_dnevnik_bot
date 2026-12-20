@@ -14,7 +14,8 @@ MAX_BOT_TOKEN = os.getenv("MAX_BOT_TOKEN")
 if not MAX_BOT_TOKEN:
     raise ValueError("Ошибка: не найден MAX_BOT_TOKEN в файле .env!")
 
-JOURNAL_FILE = "journal_max.json"
+import tempfile
+JOURNAL_FILE = os.path.join(tempfile.gettempdir(), "journal_max.json") if os.name != "nt" else "journal_max.json"
 
 bot = Bot(token=MAX_BOT_TOKEN)
 dp = Dispatcher()
