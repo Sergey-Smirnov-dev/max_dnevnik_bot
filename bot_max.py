@@ -3,6 +3,7 @@ import json
 import os
 import tempfile
 import threading
+import time
 from datetime import datetime
 from http.server import HTTPServer, BaseHTTPRequestHandler
 from dotenv import load_dotenv
@@ -25,8 +26,9 @@ dp = Dispatcher()
 # Храним текущий режим диалога для каждого пользователя (сон или знак)
 user_state = {}
 
-# Храним ID уже обработанных сообщений, чтобы исключить двойные ответы
-processed_mids = set()
+# Надёжная защита от дублей: храним (user_id, text) -> время последнего ответа
+recent_messages = {}
+DEDUP_WINDOW_SEC = 25
 
 WELCOME_TEXT = """Добро пожаловать в дневник осознанности и знаков.
 
@@ -46,6 +48,19 @@ IGNORE_JOURNAL_PHRASES = {
     "не понял", "ничего не понял", "расшифруй", "поясни", "поясни подробнее",
     "что это", "это что", "кто ты", "что", "а", "смешно", "спасибо", "понял", "привет"
 }
+
+
+def is_duplicate(user_id: str, text: str) -> bool:
+    now = time.time()
+    expired = [k for k, ts in recent_messages.items() if now - ts > DEDUP_WINDOW_SEC]
+    for k in expired:
+        recent_messages.pop(k, None)
+
+    key = (user_id, text.strip())
+    if key in recent_messages:
+        return True
+    recent_messages[key] = now
+    return False
 
 
 def load_journal() -> dict:
@@ -84,6 +99,8 @@ async def on_bot_started(event: BotStarted):
 @dp.message_created(Command("start"))
 async def cmd_start(event: MessageCreated):
     user_id = str(event.message.sender.user_id)
+    if is_duplicate(user_id, "/start"):
+        return
     user_state.pop(user_id, None)
     chat_history.pop(user_id, None)
     await event.message.answer(WELCOME_TEXT)
@@ -92,6 +109,8 @@ async def cmd_start(event: MessageCreated):
 @dp.message_created(Command("dream"))
 async def cmd_dream(event: MessageCreated):
     user_id = str(event.message.sender.user_id)
+    if is_duplicate(user_id, "/dream"):
+        return
     user_state[user_id] = "dream"
     await event.message.answer("Опишите ваш утренний сон:")
 
@@ -99,6 +118,8 @@ async def cmd_dream(event: MessageCreated):
 @dp.message_created(Command("sign"))
 async def cmd_sign(event: MessageCreated):
     user_id = str(event.message.sender.user_id)
+    if is_duplicate(user_id, "/sign"):
+        return
     user_state[user_id] = "sign"
     await event.message.answer("Опишите увиденный знак и о чём вы думали в этот момент:")
 
@@ -106,6 +127,8 @@ async def cmd_sign(event: MessageCreated):
 @dp.message_created(Command("itog"))
 async def cmd_itog(event: MessageCreated):
     user_id = str(event.message.sender.user_id)
+    if is_duplicate(user_id, "/itog"):
+        return
     user_state.pop(user_id, None)
     journal = load_journal()
     today = datetime.now().strftime("%Y-%m-%d")
@@ -130,19 +153,16 @@ async def cmd_itog(event: MessageCreated):
 
 @dp.message_created()
 async def handle_text(event: MessageCreated):
-    mid = getattr(event.message.body, "mid", None)
-    if mid:
-        if mid in processed_mids:
-            return
-        processed_mids.add(mid)
-        if len(processed_mids) > 1000:
-            processed_mids.clear()
-
     text = (event.message.body.text or "").strip()
     if not text or text.startswith("/"):
         return
 
     user_id = str(event.message.sender.user_id)
+
+    # Блокируем любой повтор того же сообщения в течение 25 секунд
+    if is_duplicate(user_id, text):
+        return
+
     clean_text = text.lower().rstrip("?!., ")
 
     # Если пользователь просит подвести итог обычными словами (без команды /itog)
@@ -180,7 +200,7 @@ async def main():
         BotCommand(name="itog", description="Подвести итоги дня")
     )
     print("Бот MAX запущен и ждёт сообщений...")
-    await dp.start_polling(bot)
+    await dp.start_polling(bot, skip_updates=True)
 
 
 if __name__ == "__main__":
