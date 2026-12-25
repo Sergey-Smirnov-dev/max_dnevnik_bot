@@ -2,3 +2,4 @@ maxapi
 openai
 python-dotenv
 python-docx
+cryptography

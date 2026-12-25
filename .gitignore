@@ -5,3 +5,6 @@ __pycache__/
 venv/
 .idea/
 journal_max.json
+.env
+data/
+journal_max.json

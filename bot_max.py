@@ -1,53 +1,75 @@
 import asyncio
+import base64
+import hashlib
 import json
+import logging
 import os
 import tempfile
 import threading
 import time
 from datetime import datetime
 from http.server import HTTPServer, BaseHTTPRequestHandler
+from cryptography.fernet import Fernet, InvalidToken
 from dotenv import load_dotenv
 from maxapi import Bot, Dispatcher
 from maxapi.types import MessageCreated, BotStarted, Command, BotCommand
-from brain import ask_bot, chat_history
+from brain import ask_bot, clear_user_history
 
-# Загружаем ключи из скрытого файла .env
 load_dotenv()
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s [%(levelname)s] %(name)s: %(message)s"
+)
+logger = logging.getLogger("bot")
 
 MAX_BOT_TOKEN = os.getenv("MAX_BOT_TOKEN")
 if not MAX_BOT_TOKEN:
     raise ValueError("Ошибка: не найден MAX_BOT_TOKEN в файле .env!")
 
-JOURNAL_FILE = os.path.join(tempfile.gettempdir(), "journal_max.json") if os.name != "nt" else "journal_max.json"
+# Изолированная директория для данных (не в /tmp и не рядом с исходниками)
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+DATA_DIR = os.path.join(BASE_DIR, "data")
+os.makedirs(DATA_DIR, exist_ok=True)
+JOURNAL_FILE = os.path.join(DATA_DIR, "journal.enc")
+
+
+def _get_cipher() -> Fernet:
+    """Создаёт шифратор из JOURNAL_KEY или детерминированно из MAX_BOT_TOKEN."""
+    env_key = os.getenv("JOURNAL_KEY")
+    if env_key:
+        return Fernet(env_key.encode("utf-8"))
+    digest = hashlib.sha256(MAX_BOT_TOKEN.encode("utf-8")).digest()
+    derived_key = base64.urlsafe_b64encode(digest)
+    return Fernet(derived_key)
+
+
+cipher = _get_cipher()
+journal_lock = threading.Lock()
 
 bot = Bot(token=MAX_BOT_TOKEN)
 dp = Dispatcher()
 
-# Храним текущий режим диалога для каждого пользователя (сон или знак)
-user_state = {}
+# Храним текущий режим диалога для каждого пользователя ("dream" или "sign")
+user_state: dict[str, str] = {}
 
-# Надёжная защита от дублей: храним (user_id, text) -> время последнего ответа
-recent_messages = {}
+# Защита от дублей: (user_id, text) -> timestamp
+recent_messages: dict[tuple[str, str], float] = {}
 DEDUP_WINDOW_SEC = 25
 
-WELCOME_TEXT = """Добро пожаловать в дневник осознанности и знаков.
-
-Я — твой проводник. Всё вокруг — случайные встречи, числа, птицы, погода или обрывки фраз — не просто шум, а живая дорожная карта, которая откликается на твои мысли. Мы будем сверять эти подсказки с одним главным камертоном: аксиомой «Бог есть Любовь».
-
-Ты можешь писать мне свободно в течение дня или использовать команды:
-• /dream — записать и разобрать утренний сон
-• /sign — зафиксировать знак дня и свои мысли
-• /itog — подвести вечерние итоги дня
-
-Если какой-то ответ покажется туманным, просто напиши «не понял» или «расшифруй» — и я объясню всё простыми словами.
-
-С чего начнём прямо сейчас? Расскажи, что приснилось сегодня, какая мысль крутилась в голове или что необычного ты заметил за день."""
-
-# Фразы-вопросы и служебные реплики, которые не нужно сохранять в дневник как знаки дня
-IGNORE_JOURNAL_PHRASES = {
-    "не понял", "ничего не понял", "расшифруй", "поясни", "поясни подробнее",
-    "что это", "это что", "кто ты", "что", "а", "смешно", "спасибо", "понял", "привет"
-}
+WELCOME_TEXT = (
+    "Добро пожаловать в дневник осознанности и знаков.\n\n"
+    "Я — твой проводник. Всё вокруг — случайные встречи, числа, птицы, погода или обрывки фраз — "
+    "не просто шум, а живая дорожная карта, которая откликается на твои мысли. Мы будем сверять эти подсказки "
+    "с одним главным камертоном: аксиомой «Бог есть Любовь».\n\n"
+    "Чтобы запись сохранилась в дневник и вошла в вечерний итог, выбери режим:\n"
+    "• /dream — записать и разобрать утренний сон\n"
+    "• /sign — зафиксировать знак дня и свои мысли\n"
+    "• /itog — подвести вечерние итоги дня\n"
+    "• /cancel — отменить выбранный режим записи\n\n"
+    "В остальное время можешь просто общаться со мной свободно — бытовые реплики не засоряют дневник. "
+    "Если ответ покажется туманным, напиши «не понял» или «расшифруй»."
+)
 
 
 def is_duplicate(user_id: str, text: str) -> bool:
@@ -63,29 +85,62 @@ def is_duplicate(user_id: str, text: str) -> bool:
     return False
 
 
-def load_journal() -> dict:
-    if os.path.exists(JOURNAL_FILE):
-        with open(JOURNAL_FILE, "r", encoding="utf-8") as f:
-            content = f.read().strip()
-            if content:
-                return json.loads(content)
-    return {}
+def _load_journal_unlocked() -> dict:
+    """Внутреннее чтение и расшифровка (вызывать только под journal_lock)."""
+    if not os.path.exists(JOURNAL_FILE):
+        return {}
+    try:
+        with open(JOURNAL_FILE, "rb") as f:
+            encrypted_data = f.read()
+        if not encrypted_data:
+            return {}
+        decrypted_bytes = cipher.decrypt(encrypted_data)
+        return json.loads(decrypted_bytes.decode("utf-8"))
+    except InvalidToken:
+        logger.error("Не удалось расшифровать дневник: неверный ключ JOURNAL_KEY!")
+        return {}
+    except Exception:
+        logger.exception("Ошибка при чтении файла дневника")
+        return {}
 
 
-def save_journal(data: dict):
-    with open(JOURNAL_FILE, "w", encoding="utf-8") as f:
-        json.dump(data, f, ensure_ascii=False, indent=2)
+def _save_journal_unlocked(data: dict) -> None:
+    """Атомарная зашифрованная запись на диск (вызывать только под journal_lock)."""
+    raw_bytes = json.dumps(data, ensure_ascii=False, indent=2).encode("utf-8")
+    encrypted_bytes = cipher.encrypt(raw_bytes)
+
+    fd, tmp_path = tempfile.mkstemp(dir=DATA_DIR, prefix="journal_", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "wb") as tmp_file:
+            tmp_file.write(encrypted_bytes)
+            tmp_file.flush()
+            os.fsync(tmp_file.fileno())
+        os.replace(tmp_path, JOURNAL_FILE)
+    except Exception:
+        if os.path.exists(tmp_path):
+            os.remove(tmp_path)
+        raise
 
 
-def add_entry(user_id: str, entry_type: str, text: str):
-    journal = load_journal()
-    today = datetime.now().strftime("%Y-%m-%d")
-    journal.setdefault(user_id, {}).setdefault(today, []).append({
-        "time": datetime.now().strftime("%H:%M"),
-        "type": entry_type,
-        "text": text
-    })
-    save_journal(journal)
+def add_entry(user_id: str, entry_type: str, text: str) -> None:
+    """Потокобезопасное добавление записи в дневник."""
+    with journal_lock:
+        journal = _load_journal_unlocked()
+        today = datetime.now().strftime("%Y-%m-%d")
+        journal.setdefault(user_id, {}).setdefault(today, []).append({
+            "time": datetime.now().strftime("%H:%M"),
+            "type": entry_type,
+            "text": text
+        })
+        _save_journal_unlocked(journal)
+
+
+def get_today_entries(user_id: str) -> list[dict]:
+    """Потокобезопасное получение записей за сегодня."""
+    with journal_lock:
+        journal = _load_journal_unlocked()
+        today = datetime.now().strftime("%Y-%m-%d")
+        return list(journal.get(user_id, {}).get(today, []))
 
 
 @dp.bot_started()
@@ -102,7 +157,7 @@ async def cmd_start(event: MessageCreated):
     if is_duplicate(user_id, "/start"):
         return
     user_state.pop(user_id, None)
-    chat_history.pop(user_id, None)
+    clear_user_history(user_id)
     await event.message.answer(WELCOME_TEXT)
 
 
@@ -112,7 +167,7 @@ async def cmd_dream(event: MessageCreated):
     if is_duplicate(user_id, "/dream"):
         return
     user_state[user_id] = "dream"
-    await event.message.answer("Опишите ваш утренний сон:")
+    await event.message.answer("Режим записи сна включён. Опишите ваш утренний сон (или /cancel для отмены):")
 
 
 @dp.message_created(Command("sign"))
@@ -121,7 +176,18 @@ async def cmd_sign(event: MessageCreated):
     if is_duplicate(user_id, "/sign"):
         return
     user_state[user_id] = "sign"
-    await event.message.answer("Опишите увиденный знак и о чём вы думали в этот момент:")
+    await event.message.answer("Режим записи знака включён. Опишите увиденный знак и свои мысли (или /cancel для отмены):")
+
+
+@dp.message_created(Command("cancel"))
+async def cmd_cancel(event: MessageCreated):
+    user_id = str(event.message.sender.user_id)
+    if is_duplicate(user_id, "/cancel"):
+        return
+    if user_state.pop(user_id, None):
+        await event.message.answer("Режим записи отменён. Продолжаем обычный диалог.")
+    else:
+        await event.message.answer("Активного режима записи сейчас нет.")
 
 
 @dp.message_created(Command("itog"))
@@ -130,13 +196,13 @@ async def cmd_itog(event: MessageCreated):
     if is_duplicate(user_id, "/itog"):
         return
     user_state.pop(user_id, None)
-    journal = load_journal()
-    today = datetime.now().strftime("%Y-%m-%d")
-    entries = journal.get(user_id, {}).get(today, [])
 
+    entries = await asyncio.to_thread(get_today_entries, user_id)
     if not entries:
         await event.message.answer(
-            "За сегодня пока нет записей. Расскажите о сне или знаке дня, либо используйте /dream или /sign.")
+            "За сегодня в дневнике пока нет записей. Чтобы зафиксировать сон или знак для вечернего итога, "
+            "используй команды /dream или /sign."
+        )
         return
 
     history_text = "\n".join([f"[{e['time']}] {e['type']}: {e['text']}" for e in entries])
@@ -159,13 +225,11 @@ async def handle_text(event: MessageCreated):
 
     user_id = str(event.message.sender.user_id)
 
-    # Блокируем любой повтор того же сообщения в течение 25 секунд
     if is_duplicate(user_id, text):
         return
 
     clean_text = text.lower().rstrip("?!., ")
 
-    # Если пользователь просит подвести итог обычными словами (без команды /itog)
     if any(phrase in clean_text for phrase in ("итог дня", "подведи итог", "итоги дня", "картину дня")):
         await cmd_itog(event)
         return
@@ -177,17 +241,15 @@ async def handle_text(event: MessageCreated):
         reply = await asyncio.to_thread(
             ask_bot, f"Режим: УТРЕННИЙ СОН. Пользователь описал сон: {text}", user_id
         )
-        add_entry(user_id, "Сон", text)
+        await asyncio.to_thread(add_entry, user_id, "Сон", text)
     elif mode == "sign":
         reply = await asyncio.to_thread(
             ask_bot, f"Режим: ЗНАК И МЫСЛЬ ДНЯ. Запись пользователя: {text}", user_id
         )
-        add_entry(user_id, "Знак/Мысль", text)
+        await asyncio.to_thread(add_entry, user_id, "Знак/Мысль", text)
     else:
+        # Обычный диалог: отвечаем пользователю, но не засоряем файл дневника
         reply = await asyncio.to_thread(ask_bot, text, user_id)
-        if len(clean_text) > 3 and clean_text not in IGNORE_JOURNAL_PHRASES:
-            entry_label = "Сон" if any(w in clean_text for w in ("приснилось", "во сне", "снился", "снилась", "сон")) else "Знак/Мысль"
-            add_entry(user_id, entry_label, text)
 
     await event.message.answer(reply)
 
@@ -197,9 +259,10 @@ async def main():
         BotCommand(name="start", description="Начало работы и список команд"),
         BotCommand(name="dream", description="Записать утренний сон"),
         BotCommand(name="sign", description="Зафиксировать знак и мысль дня"),
-        BotCommand(name="itog", description="Подвести итоги дня")
+        BotCommand(name="itog", description="Подвести итоги дня"),
+        BotCommand(name="cancel", description="Отменить режим записи")
     )
-    print("Бот MAX запущен и ждёт сообщений...")
+    logger.info("Бот MAX запущен и ждёт сообщений...")
     await dp.start_polling(bot, skip_updates=True)
 
 
@@ -214,5 +277,8 @@ if __name__ == "__main__":
             pass
 
 
-    threading.Thread(target=lambda: HTTPServer(("0.0.0.0", 8080), HealthHandler).serve_forever(), daemon=True).start()
+    threading.Thread(
+        target=lambda: HTTPServer(("0.0.0.0", 8080), HealthHandler).serve_forever(),
+        daemon=True
+    ).start()
     asyncio.run(main())
