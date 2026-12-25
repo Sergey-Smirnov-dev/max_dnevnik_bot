@@ -74,9 +74,10 @@ dp = Dispatcher()
 # Храним текущий режим диалога для каждого пользователя ("dream" или "sign")
 user_state: dict[str, str] = {}
 
-# Защита от дублей: (user_id, text) -> timestamp
-recent_messages: dict[tuple[str, str], float] = {}
-DEDUP_WINDOW_SEC = 25
+# Храним ID уже обработанных сообщений: key -> timestamp
+processed_events: dict[str, float] = {}
+DEDUP_WINDOW_SEC = 180
+dedup_lock = threading.Lock()
 
 WELCOME_TEXT = (
     "Добро пожаловать в дневник осознанности и знаков.\n\n"
@@ -92,22 +93,25 @@ WELCOME_TEXT = (
     "Если ответ покажется туманным, напиши «не понял» или «расшифруй»."
 )
 
+def is_duplicate(event: MessageCreated) -> bool:
+    """Отсекает повторную обработку одного и того же входящего сообщения по его mid."""
+    mid = getattr(event.message.body, "mid", None) or getattr(event.message, "id", None)
+    user_id = str(event.message.sender.user_id)
+    text = (event.message.body.text or "").strip()
+    key = f"mid:{mid}" if mid else f"txt:{user_id}:{text}"
 
-def is_duplicate(user_id: str, text: str) -> bool:
     now = time.time()
-    expired = [k for k, ts in recent_messages.items() if now - ts > DEDUP_WINDOW_SEC]
-    for k in expired:
-        recent_messages.pop(k, None)
+    with dedup_lock:
+        expired = [k for k, ts in processed_events.items() if now - ts > DEDUP_WINDOW_SEC]
+        for k in expired:
+            processed_events.pop(k, None)
 
-    key = (user_id, text.strip())
-    if key in recent_messages:
-        return True
-    recent_messages[key] = now
-    return False
-
+        if key in processed_events:
+            return True
+        processed_events[key] = now
+        return False
 
 def _load_journal_unlocked() -> dict:
-    """Внутреннее чтение и расшифровка (вызывать только под journal_lock)."""
     if not os.path.exists(JOURNAL_FILE):
         return {}
     try:
@@ -124,9 +128,7 @@ def _load_journal_unlocked() -> dict:
         logger.exception("Ошибка при чтении файла дневника")
         return {}
 
-
 def _save_journal_unlocked(data: dict) -> None:
-    """Атомарная зашифрованная запись на диск (вызывать только под journal_lock)."""
     raw_bytes = json.dumps(data, ensure_ascii=False, indent=2).encode("utf-8")
     encrypted_bytes = cipher.encrypt(raw_bytes)
 
@@ -142,9 +144,7 @@ def _save_journal_unlocked(data: dict) -> None:
             os.remove(tmp_path)
         raise
 
-
 def add_entry(user_id: str, entry_type: str, text: str) -> None:
-    """Потокобезопасное добавление записи в дневник."""
     with journal_lock:
         journal = _load_journal_unlocked()
         today = datetime.now().strftime("%Y-%m-%d")
@@ -155,69 +155,14 @@ def add_entry(user_id: str, entry_type: str, text: str) -> None:
         })
         _save_journal_unlocked(journal)
 
-
 def get_today_entries(user_id: str) -> list[dict]:
-    """Потокобезопасное получение записей за сегодня."""
     with journal_lock:
         journal = _load_journal_unlocked()
         today = datetime.now().strftime("%Y-%m-%d")
         return list(journal.get(user_id, {}).get(today, []))
 
-
-@dp.bot_started()
-async def on_bot_started(event: BotStarted):
-    await event.bot.send_message(
-        chat_id=event.chat_id,
-        text=WELCOME_TEXT
-    )
-
-
-@dp.message_created(Command("start"))
-async def cmd_start(event: MessageCreated):
-    user_id = str(event.message.sender.user_id)
-    if is_duplicate(user_id, "/start"):
-        return
+async def _process_itog(event: MessageCreated, user_id: str) -> None:
     user_state.pop(user_id, None)
-    clear_user_history(user_id)
-    await event.message.answer(WELCOME_TEXT)
-
-
-@dp.message_created(Command("dream"))
-async def cmd_dream(event: MessageCreated):
-    user_id = str(event.message.sender.user_id)
-    if is_duplicate(user_id, "/dream"):
-        return
-    user_state[user_id] = "dream"
-    await event.message.answer("Режим записи сна включён. Опишите ваш утренний сон (или /cancel для отмены):")
-
-
-@dp.message_created(Command("sign"))
-async def cmd_sign(event: MessageCreated):
-    user_id = str(event.message.sender.user_id)
-    if is_duplicate(user_id, "/sign"):
-        return
-    user_state[user_id] = "sign"
-    await event.message.answer("Режим записи знака включён. Опишите увиденный знак и свои мысли (или /cancel для отмены):")
-
-
-@dp.message_created(Command("cancel"))
-async def cmd_cancel(event: MessageCreated):
-    user_id = str(event.message.sender.user_id)
-    if is_duplicate(user_id, "/cancel"):
-        return
-    if user_state.pop(user_id, None):
-        await event.message.answer("Режим записи отменён. Продолжаем обычный диалог.")
-    else:
-        await event.message.answer("Активного режима записи сейчас нет.")
-
-
-@dp.message_created(Command("itog"))
-async def cmd_itog(event: MessageCreated):
-    user_id = str(event.message.sender.user_id)
-    if is_duplicate(user_id, "/itog"):
-        return
-    user_state.pop(user_id, None)
-
     entries = await asyncio.to_thread(get_today_entries, user_id)
     if not entries:
         await event.message.answer(
@@ -237,22 +182,66 @@ async def cmd_itog(event: MessageCreated):
     )
     await event.message.answer(reply)
 
+@dp.bot_started()
+async def on_bot_started(event: BotStarted):
+    await event.bot.send_message(chat_id=event.chat_id, text=WELCOME_TEXT)
+
+@dp.message_created(Command("start"))
+async def cmd_start(event: MessageCreated):
+    if is_duplicate(event):
+        return
+    user_id = str(event.message.sender.user_id)
+    user_state.pop(user_id, None)
+    clear_user_history(user_id)
+    await event.message.answer(WELCOME_TEXT)
+
+@dp.message_created(Command("dream"))
+async def cmd_dream(event: MessageCreated):
+    if is_duplicate(event):
+        return
+    user_id = str(event.message.sender.user_id)
+    user_state[user_id] = "dream"
+    await event.message.answer("Режим записи сна включён. Опишите ваш утренний сон (или /cancel для отмены):")
+
+@dp.message_created(Command("sign"))
+async def cmd_sign(event: MessageCreated):
+    if is_duplicate(event):
+        return
+    user_id = str(event.message.sender.user_id)
+    user_state[user_id] = "sign"
+    await event.message.answer("Режим записи знака включён. Опишите увиденный знак и свои мысли (или /cancel для отмены):")
+
+@dp.message_created(Command("cancel"))
+async def cmd_cancel(event: MessageCreated):
+    if is_duplicate(event):
+        return
+    user_id = str(event.message.sender.user_id)
+    if user_state.pop(user_id, None):
+        await event.message.answer("Режим записи отменён. Продолжаем обычный диалог.")
+    else:
+        await event.message.answer("Активного режима записи сейчас нет.")
+
+@dp.message_created(Command("itog"))
+async def cmd_itog(event: MessageCreated):
+    if is_duplicate(event):
+        return
+    user_id = str(event.message.sender.user_id)
+    await _process_itog(event, user_id)
 
 @dp.message_created()
 async def handle_text(event: MessageCreated):
+    if is_duplicate(event):
+        return
+
     text = (event.message.body.text or "").strip()
     if not text or text.startswith("/"):
         return
 
     user_id = str(event.message.sender.user_id)
-
-    if is_duplicate(user_id, text):
-        return
-
     clean_text = text.lower().rstrip("?!., ")
 
     if any(phrase in clean_text for phrase in ("итог дня", "подведи итог", "итоги дня", "картину дня")):
-        await cmd_itog(event)
+        await _process_itog(event, user_id)
         return
 
     mode = user_state.pop(user_id, None)
@@ -269,11 +258,9 @@ async def handle_text(event: MessageCreated):
         )
         await asyncio.to_thread(add_entry, user_id, "Знак/Мысль", text)
     else:
-        # Обычный диалог: отвечаем пользователю, но не засоряем файл дневника
         reply = await asyncio.to_thread(ask_bot, text, user_id)
 
     await event.message.answer(reply)
-
 
 async def main():
     await bot.set_commands(
@@ -286,7 +273,6 @@ async def main():
     logger.info("Бот MAX запущен и ждёт сообщений...")
     await dp.start_polling(bot, skip_updates=True)
 
-
 if __name__ == "__main__":
     class HealthHandler(BaseHTTPRequestHandler):
         def do_GET(self):
@@ -296,7 +282,6 @@ if __name__ == "__main__":
 
         def log_message(self, format, *args):
             pass
-
 
     threading.Thread(
         target=lambda: HTTPServer(("0.0.0.0", 8080), HealthHandler).serve_forever(),
