@@ -28,9 +28,30 @@ if not MAX_BOT_TOKEN:
     raise ValueError("Ошибка: не найден MAX_BOT_TOKEN в файле .env!")
 
 # Изолированная директория для данных (не в /tmp и не рядом с исходниками)
-BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-DATA_DIR = os.path.join(BASE_DIR, "data")
-os.makedirs(DATA_DIR, exist_ok=True)
+def _resolve_data_dir() -> str:
+    """Выбирает доступную для записи изолированную папку вне исходников проекта."""
+    candidates = []
+    if os.name == "nt":
+        local_app = os.getenv("LOCALAPPDATA")
+        if local_app:
+            candidates.append(os.path.join(local_app, "dnevnik_bot"))
+    else:
+        candidates.append(os.path.join(os.path.expanduser("~"), ".local", "share", "dnevnik_bot"))
+    candidates.append(os.path.join(tempfile.gettempdir(), "dnevnik_bot_secure"))
+
+    for path in candidates:
+        try:
+            os.makedirs(path, mode=0o700, exist_ok=True)
+            test_file = os.path.join(path, ".write_test")
+            with open(test_file, "wb") as f:
+                f.write(b"1")
+            os.remove(test_file)
+            return path
+        except OSError:
+            continue
+    raise RuntimeError("Не найдена директория с правами на запись для дневника!")
+
+DATA_DIR = _resolve_data_dir()
 JOURNAL_FILE = os.path.join(DATA_DIR, "journal.enc")
 
 
