@@ -13,7 +13,10 @@ from http.server import HTTPServer, BaseHTTPRequestHandler
 from cryptography.fernet import Fernet, InvalidToken
 from dotenv import load_dotenv
 from maxapi import Bot, Dispatcher
-from maxapi.types import MessageCreated, BotStarted, Command, BotCommand
+from maxapi.types import (
+    MessageCreated, BotStarted, Command, BotCommand,
+    MessageCallback, CallbackButton, ButtonsPayload, Attachment
+)
 from brain import ask_bot, clear_user_history
 
 load_dotenv()
@@ -98,7 +101,21 @@ WELCOME_TEXT = (
     "• /itog — подвести итоги дня по всей нашей переписке\n"
     "• /cancel — отменить выбранный режим"
 )
-
+MAIN_MENU = Attachment(
+    type="inline_keyboard",
+    payload=ButtonsPayload(
+        buttons=[
+            [
+                CallbackButton(text="🌙 Разобрать сон", payload="mode_dream"),
+                CallbackButton(text="✨ Записать знак", payload="mode_sign"),
+            ],
+            [
+                CallbackButton(text="📖 Итог дня", payload="mode_itog"),
+                CallbackButton(text="❓ Как это работает", payload="mode_help"),
+            ]
+        ]
+    )
+)
 
 def is_duplicate(event: MessageCreated) -> bool:
     """Отсекает повторную обработку одного и того же входящего сообщения по его mid."""
@@ -238,7 +255,11 @@ async def _process_itog(event: MessageCreated, user_id: str) -> None:
 async def on_bot_started(event: BotStarted):
     user_id = str(getattr(event.user, "user_id", "") or event.chat_id)
     await asyncio.to_thread(register_user, user_id)
-    await event.bot.send_message(chat_id=event.chat_id, text=WELCOME_TEXT)
+    await event.bot.send_message(
+        chat_id=event.chat_id,
+        text=WELCOME_TEXT,
+        attachments=[MAIN_MENU]
+    )
 
 
 @dp.message_created(Command("start"))
@@ -249,8 +270,24 @@ async def cmd_start(event: MessageCreated):
     await asyncio.to_thread(register_user, user_id)
     user_state.pop(user_id, None)
     clear_user_history(user_id)
-    await event.message.answer(WELCOME_TEXT)
+    await event.message.answer(WELCOME_TEXT, attachments=[MAIN_MENU])
 
+@dp.message_callback()
+async def on_menu_click(event: MessageCallback):
+    user_id = str(event.callback.user.user_id)
+    action = event.callback.payload
+
+    if action == "mode_dream":
+        user_state[user_id] = "dream"
+        await event.message.answer("Режим записи сна включён. Опиши свой утренний сон (или нажми /cancel для отмены):")
+    elif action == "mode_sign":
+        user_state[user_id] = "sign"
+        await event.message.answer("Режим записи знака включён. Опиши увиденный знак и свои мысли (или /cancel для отмены):")
+    elif action == "mode_itog":
+        await _process_itog(event, user_id)
+    elif action == "mode_help":
+        reply = await asyncio.to_thread(ask_bot, "Кто ты и как тобой пользоваться?", user_id)
+        await event.message.answer(reply, attachments=[MAIN_MENU])
 
 @dp.message_created(Command("stats"))
 async def cmd_stats(event: MessageCreated):
